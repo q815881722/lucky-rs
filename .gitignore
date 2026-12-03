@@ -1,0 +1,28 @@
+# 构建产物
+/target
+**/*.rs.bk
+
+# 运行期文件
+lucky.conf
+lucky.conf.bak
+*.conf
+!config.example.json
+data/
+logs/
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 本地预览图（文档里的截图放在 docs/screenshots）
+preview-*.png
+glass-*.png
+m-*.png
+
+# 交付二进制（用 Releases 分发）
+lucky-rs-linux-*
+lucky-rs-darwin-*
+lucky-rs-windows-*

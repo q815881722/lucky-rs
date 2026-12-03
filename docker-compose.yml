@@ -1,0 +1,22 @@
+services:
+  lucky-rs:
+    build:
+      context: .
+      # 想按本机 CPU 极限优化时打开下面一行（换机器需重新构建）
+      # args: { RUSTFLAGS: "-C target-cpu=native" }
+    # image: ghcr.io/你的用户名/lucky-rs:latest
+    container_name: lucky-rs
+    restart: unless-stopped
+
+    # 端口转发 / 反向代理 / DLNA / STUN 需要真实网络栈，强烈建议 host 模式。
+    # 若必须用桥接网络，请注释掉 network_mode，改用下面的 ports 映射。
+    network_mode: host
+    # ports:
+    #   - "16601:16601"   # 管理后台
+    #   - "8080:8080"     # 示例：端口转发 / 反代监听端口
+
+    volumes:
+      - ./data:/app/data
+
+    environment:
+      - TZ=Asia/Shanghai
