@@ -4,7 +4,7 @@ services:
       context: .
       # 想按本机 CPU 极限优化时打开下面一行（换机器需重新构建）
       # args: { RUSTFLAGS: "-C target-cpu=native" }
-    # image: ghcr.io/你的用户名/lucky-rs:latest
+    # image: ghcr.io/q815881722/lucky-rs:latest
     container_name: lucky-rs
     restart: unless-stopped
 

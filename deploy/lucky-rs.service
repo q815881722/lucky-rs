@@ -1,6 +1,6 @@
 [Unit]
 Description=Lucky RS - 高性能网络工具箱（端口转发 / 反向代理 / DDNS）
-Documentation=https://github.com/你的用户名/lucky-rs
+Documentation=https://github.com/q815881722/lucky-rs
 After=network-online.target
 Wants=network-online.target
 

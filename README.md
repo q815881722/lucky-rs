@@ -30,7 +30,7 @@
 
 ```bash
 mkdir -p /opt/lucky && cd /opt/lucky
-curl -fsSLO https://raw.githubusercontent.com/你的用户名/lucky-rs/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/q815881722/lucky-rs/main/docker-compose.yml
 docker compose up -d
 ```
 
@@ -51,7 +51,7 @@ docker run -d --name lucky-rs --restart unless-stopped \
 自己构建镜像：
 
 ```bash
-git clone https://github.com/你的用户名/lucky-rs.git && cd lucky-rs
+git clone https://github.com/q815881722/lucky-rs.git && cd lucky-rs
 docker build -t lucky-rs:latest .
 # 追求极限性能（按构建机 CPU 优化，不能跨机器分发）：
 docker build --build-arg RUSTFLAGS="-C target-cpu=native" -t lucky-rs:latest .
@@ -80,7 +80,7 @@ journalctl -u lucky-rs -f
 ### 方式三：源码编译
 
 ```bash
-git clone https://github.com/你的用户名/lucky-rs.git && cd lucky-rs
+git clone https://github.com/q815881722/lucky-rs.git && cd lucky-rs
 cargo build --release
 # 产物：target/release/lucky-rs
 ```
