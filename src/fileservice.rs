@@ -20,29 +20,93 @@ use tokio_util::sync::CancellationToken;
 
 type RBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
 
-pub struct FileServiceManager { state: Arc<AppState> }
+struct RunningService { cancel: CancellationToken, sig: u64, handle: tokio::task::JoinHandle<()> }
+
+pub struct FileServiceManager {
+    state: Arc<AppState>,
+    running: DashMap<&'static str, RunningService>,
+}
+
+fn cfg_sig<T: serde::Serialize>(v: &T) -> u64 {
+    let mut sig = 0u64;
+    for b in serde_json::to_vec(v).unwrap_or_default() {
+        sig = sig.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    sig
+}
 
 impl FileServiceManager {
-    pub fn new(state: Arc<AppState>) -> Arc<Self> { Arc::new(Self { state }) }
+    pub fn new(state: Arc<AppState>) -> Arc<Self> {
+        Arc::new(Self { state, running: DashMap::new() })
+    }
     pub async fn run(self: Arc<Self>) {
         let mut rx = self.state.reload_rx.clone();
-        self.start();
-        // 配置变化时仅重新拉取开关状态；监听端口变化需重启进程（UI 提示）
-        while rx.changed().await.is_ok() { self.start(); }
+        self.apply().await;
+        while rx.changed().await.is_ok() { self.apply().await; }
     }
-    fn start(&self) {
+
+    /// 配置变化时取消旧监听再启动新的。此前是无条件 spawn 且不取消旧任务，
+    /// 结果既改不动配置（旧任务仍在跑），又会端口冲突刷一屏「监听失败」。
+    async fn restart_if_changed<F>(&self, key: &'static str, sig: u64, build: F)
+    where
+        F: FnOnce(CancellationToken) -> tokio::task::JoinHandle<()>,
+    {
+        if let Some(r) = self.running.get(key) {
+            if r.sig == sig {
+                return;
+            }
+        }
+        // 先取消并等旧任务真正退出（释放监听端口），否则新任务绑定会失败
+        if let Some((_, old)) = self.running.remove(key) {
+            old.cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), old.handle).await;
+        }
+        let cancel = CancellationToken::new();
+        let handle = build(cancel.clone());
+        self.running.insert(key, RunningService { cancel, sig, handle });
+    }
+
+    async fn stop(&self, key: &'static str) {
+        if let Some((_, r)) = self.running.remove(key) {
+            r.cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), r.handle).await;
+        }
+    }
+
+    async fn apply(&self) {
         let cfg = self.state.config();
+
         if cfg.WebDAVConfigure.Enable {
-            let c = cfg.WebDAVConfigure.clone(); let st = self.state.clone();
-            tokio::spawn(async move { webdav_server(c, st).await });
+            let c = cfg.WebDAVConfigure.clone();
+            let st = self.state.clone();
+            self.restart_if_changed("webdav", cfg_sig(&c), move |cancel| {
+                let st2 = st.clone();
+                tokio::spawn(async move { webdav_server(c, st2, cancel).await })
+            }).await;
+        } else {
+            self.stop("webdav").await;
         }
+
         if cfg.FTPConfigure.Enable {
-            let c = cfg.FTPConfigure.clone(); let st = self.state.clone();
-            tokio::spawn(async move { ftp_server(c, st).await });
+            let c = cfg.FTPConfigure.clone();
+            let st = self.state.clone();
+            self.restart_if_changed("ftp", cfg_sig(&c), move |cancel| {
+                let st2 = st.clone();
+                tokio::spawn(async move { ftp_server(c, st2, cancel).await })
+            }).await;
+        } else {
+            self.stop("ftp").await;
         }
+
         if cfg.FileBrowserConfigure.Enable {
-            let c = cfg.FileBrowserConfigure.clone(); let st = self.state.clone();
-            tokio::spawn(async move { browser_server(c, st).await });
+            let c = cfg.FileBrowserConfigure.clone();
+            let st = self.state.clone();
+            self.restart_if_changed("browser", cfg_sig(&c), move |cancel| {
+                let st2 = st.clone();
+                tokio::spawn(async move { browser_server(c, st2, cancel).await })
+            }).await;
+        } else {
+            self.stop("browser").await;
         }
     }
 }
@@ -90,12 +154,17 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-async fn webdav_server(cfg: WebDAVConfigure, state: Arc<AppState>) {
+async fn webdav_server(cfg: WebDAVConfigure, state: Arc<AppState>, cancel: CancellationToken) {
     let addr = SocketAddr::new(cfg.ListenIP.parse().unwrap_or("0.0.0.0".parse().unwrap()), cfg.ListenPort);
     let listener = match TcpListener::bind(addr).await { Ok(l) => l, Err(e) => { state.logs.push("error", format!("WebDAV 监听失败: {e}")); return; } };
     state.logs.push("info", format!("WebDAV 已监听 {addr}"));
     let cfg = Arc::new(cfg);
-    while let Ok((stream, _)) = listener.accept().await {
+    loop {
+        let accept = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept() => r,
+        };
+        let (stream, _) = match accept { Ok(v) => v, Err(_) => continue };
         let c = cfg.clone(); let st = state.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| webdav_handle(req, c.clone(), st.clone()));
@@ -175,9 +244,15 @@ async fn webdav_handle(req: Request<Incoming>, cfg: Arc<WebDAVConfigure>, state:
                 match tokio::fs::write(&p, &body).await { Ok(_) => (201, Bytes::new(), "text/plain"), Err(_) => (500, Bytes::from_static(b"Write error"), "text/plain") }
             } else { (400, Bytes::new(), "text/plain") }
         }
-        "DELETE" => match if p.is_dir() { tokio::fs::remove_dir_all(&p).await } else { tokio::fs::remove_file(&p).await } {
-            Ok(_) => (204, Bytes::new(), "text/plain"), Err(_) => (404, Bytes::new(), "text/plain")
-        },
+        "DELETE" => {
+            if user.ReadOnly || !user.AllowWrite {
+                (403, Bytes::from_static(b"Forbidden"), "text/plain")
+            } else {
+                match if p.is_dir() { tokio::fs::remove_dir_all(&p).await } else { tokio::fs::remove_file(&p).await } {
+                    Ok(_) => (204, Bytes::new(), "text/plain"), Err(_) => (404, Bytes::new(), "text/plain")
+                }
+            }
+        }
         "MKCOL" => match tokio::fs::create_dir(&p).await { Ok(_) => (201, Bytes::new(), "text/plain"), Err(_) => (405, Bytes::new(), "text/plain") },
         "COPY" | "MOVE" => {
             if let Some(d) = destination.clone() {
@@ -194,7 +269,7 @@ async fn webdav_handle(req: Request<Incoming>, cfg: Arc<WebDAVConfigure>, state:
         .body(Full::<Bytes>::new(out).map_err(|e| match e {}).boxed()).unwrap())
 }
 
-async fn ftp_server(cfg: FTPConfigure, state: Arc<AppState>) {
+async fn ftp_server(cfg: FTPConfigure, state: Arc<AppState>, cancel: CancellationToken) {
     let addr = SocketAddr::new(cfg.ListenIP.parse().unwrap_or("0.0.0.0".parse().unwrap()), cfg.ListenPort);
     let listener = match StdTcpListener::bind(addr) { Ok(l) => l, Err(e) => { state.logs.push("error", format!("FTP 监听失败: {e}")); return; } };
     let _ = listener.set_nonblocking(true);
@@ -202,7 +277,12 @@ async fn ftp_server(cfg: FTPConfigure, state: Arc<AppState>) {
     state.logs.push("info", format!("FTP 已监听 {addr}"));
     let passive = Arc::new(AtomicU16::new(cfg.PassivePortStart.max(1024)));
     let cfg = Arc::new(cfg);
-    while let Ok((stream, _)) = listener.accept().await {
+    loop {
+        let accept = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept() => r,
+        };
+        let (stream, _) = match accept { Ok(v) => v, Err(_) => continue };
         let c = cfg.clone(); let st = state.clone(); let ps = passive.clone();
         tokio::spawn(async move { ftp_session(stream, c, st, ps).await });
     }
@@ -217,6 +297,13 @@ async fn ftp_session(mut stream: TcpStream, cfg: Arc<FTPConfigure>, state: Arc<A
     let mut cwd = PathBuf::from("/");
     let mut pasv: Option<StdTcpListener> = None;
     let mut buf = vec![0u8; 8192];
+    // 被动模式必须返回客户端能连到的真实地址，固定 127,0,0,1 会让公网客户端无法连接
+    let pasv_ip = match stream.local_addr().map(|a| a.ip()) {
+        Ok(std::net::IpAddr::V4(v4)) if !v4.is_loopback() && !v4.is_unspecified() => {
+            let o = v4.octets(); format!("{},{},{},{}", o[0], o[1], o[2], o[3])
+        }
+        _ => "127,0,0,1".to_string(),
+    };
     loop {
         let n = match stream.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => n };
         let line = String::from_utf8_lossy(&buf[..n]).trim().to_string();
@@ -248,7 +335,7 @@ async fn ftp_session(mut stream: TcpStream, cfg: Arc<FTPConfigure>, state: Arc<A
             "PASV" => {
                 let port = next_passive(&passive, &cfg);
                 match StdTcpListener::bind(("0.0.0.0", port)) {
-                    Ok(l) => { let _ = l.set_nonblocking(true); pasv = Some(l); format!("227 Entering Passive Mode (127,0,0,1,{},{})", port >> 8, port & 0xff) }
+                    Ok(l) => { let _ = l.set_nonblocking(true); pasv = Some(l); format!("227 Entering Passive Mode ({},{},{})", pasv_ip, port >> 8, port & 0xff) }
                     Err(_) => "425 Can't open passive connection".to_string(),
                 }
             }
@@ -353,12 +440,17 @@ fn resolve_ftp_root(cfg: &FTPConfigure, user: &str, cwd: &Path, arg: &str) -> Pa
     out
 }
 
-async fn browser_server(cfg: FileBrowserConfigure, state: Arc<AppState>) {
+async fn browser_server(cfg: FileBrowserConfigure, state: Arc<AppState>, cancel: CancellationToken) {
     let addr = SocketAddr::new(cfg.ListenIP.parse().unwrap_or("0.0.0.0".parse().unwrap()), cfg.ListenPort);
     let listener = match TcpListener::bind(addr).await { Ok(l) => l, Err(e) => { state.logs.push("error", format!("文件浏览器监听失败: {e}")); return; } };
     state.logs.push("info", format!("文件浏览器已监听 {addr}"));
     let cfg = Arc::new(cfg);
-    while let Ok((stream, _)) = listener.accept().await {
+    loop {
+        let accept = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = listener.accept() => r,
+        };
+        let (stream, _) = match accept { Ok(v) => v, Err(_) => continue };
         let c = cfg.clone(); let st = state.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| browser_handle(req, c.clone(), st.clone()));
@@ -368,6 +460,22 @@ async fn browser_server(cfg: FileBrowserConfigure, state: Arc<AppState>) {
 }
 
 async fn browser_handle(req: Request<Incoming>, cfg: Arc<FileBrowserConfigure>, state: Arc<AppState>) -> Result<Response<RBody>, io::Error> {
+    // 鉴权必须先于任何文件操作：此前 EnableBasicAuth 只在结构体里，从未校验，
+    // 监听 0.0.0.0 时任何人都能匿名浏览/下载/上传/删除。
+    if cfg.EnableBasicAuth {
+        let denied = if cfg.Users.is_empty() {
+            true // 开了鉴权却没配用户：拒绝服务，而不是放行
+        } else {
+            check_auth(&req, &cfg.Users).is_none()
+        };
+        if denied {
+            return Ok(Response::builder()
+                .status(401)
+                .header("www-authenticate", "Basic realm=\"FileBrowser\"")
+                .body(Full::<Bytes>::new(Bytes::from_static(b"Unauthorized")).map_err(|e| match e {}).boxed())
+                .unwrap());
+        }
+    }
     let uri = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();

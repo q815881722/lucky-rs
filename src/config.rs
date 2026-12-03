@@ -159,6 +159,7 @@ pub struct SubRule {
     pub BasicAuthUser: String,
     pub BasicAuthPasswd: String,
     pub SafeIPMode: String,
+    pub SafeGroupKey: String,
     pub SafeUserAgentMode: String,
     pub UserAgentfilter: Vec<String>,
     pub CustomRobotTxt: bool,
@@ -201,6 +202,8 @@ pub struct SSLCertficate {
     pub CertBase64: String,
     pub KeyBase64: String,
     pub AddTime: String,
+    /// 该证书服务的域名列表，用于 TLS SNI 多证书分发；留空则退回单证书模式
+    pub Domains: Vec<String>,
 }
 
 #[allow(non_snake_case)]
@@ -338,6 +341,9 @@ pub struct LogEntry {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    /// 单调递增序号，仅内部使用，用于增量拉取
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 impl LogBuf {
@@ -358,10 +364,12 @@ impl LogBuf {
     }
     pub fn push(&self, level: &str, content: impl Into<String>) {
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let seq = self.total.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let entry = LogEntry {
             timestamp: ts,
             content: content.into(),
             level: Some(level.to_string()),
+            seq,
         };
         let cap = *self.cap.read();
         let mut q = self.inner.write();
@@ -369,29 +377,22 @@ impl LogBuf {
             q.pop_front();
         }
         q.push_back(entry);
-        self.total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn latest(&self, n: usize) -> Vec<LogEntry> {
         let q = self.inner.read();
         q.iter().rev().take(n.min(4096)).cloned().collect::<Vec<_>>().into_iter().rev().collect()
     }
-    pub fn since(&self, ts: u64) -> (Vec<LogEntry>, u64) {
+    /// 增量拉取：返回序号大于 `after_seq` 的日志（最多 500 条）与当前最大序号。
+    /// 之前这里是空实现，`ts` 被丢弃，每次都返回最后 200 条。
+    pub fn since(&self, after_seq: u64) -> (Vec<LogEntry>, u64) {
         let q = self.inner.read();
         let last = self.total.load(std::sync::atomic::Ordering::Relaxed);
-        let skip = last.saturating_sub(q.len() as u64);
-        let out = q
-            .iter()
-            .rev()
-            .take_while(|_e| {
-                // 前端传入的 pre 是上一批日志的时间戳（毫秒），这里按条数回退近似即可
-                let _ = ts;
-                true
-            })
-            .take(200)
-            .cloned()
-            .collect::<Vec<_>>();
-        let _ = skip;
-        (out.into_iter().rev().collect(), last)
+        let mut out: Vec<LogEntry> = q.iter().filter(|e| e.seq > after_seq).cloned().collect();
+        if out.len() > 500 {
+            let cut = out.len() - 500;
+            out.drain(..cut);
+        }
+        (out, last)
     }
 }
 

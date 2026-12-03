@@ -33,6 +33,27 @@ pub fn parse_cidrs(list: &[String]) -> Vec<IpNet> {
         .collect()
 }
 
+/// 带缓存的 CIDR 解析：反代每条请求都会用到黑白名单，
+/// 之前每请求都重新解析一遍字符串，是热路径上最明显的一处浪费。
+pub fn parse_cidrs_cached(list: &[String]) -> Vec<IpNet> {
+    use dashmap::DashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<DashMap<String, Vec<IpNet>>> = OnceLock::new();
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let key = list.join(",");
+    let cache = CACHE.get_or_init(DashMap::new);
+    if let Some(v) = cache.get(&key) {
+        return v.clone();
+    }
+    let parsed = parse_cidrs(list);
+    if cache.len() < 256 {
+        cache.insert(key, parsed.clone());
+    }
+    parsed
+}
+
 pub fn ip_hit(ip: IpAddr, list: &[IpNet]) -> bool {
     list.iter().any(|n| n.contains(&ip))
 }

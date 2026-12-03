@@ -115,10 +115,10 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release
 | 功能 | 说明 |
 |---|---|
 | 端口转发 | TCP / UDP，支持端口段、多目标轮询、连接数限制、IP 黑白名单 |
-| 反向代理 | 域名 + 路径路由、多上游负载均衡、WebSocket、TLS、自定义请求头 |
-| Web 服务 | 静态站点、目录列表、301/302 重定向、自定义响应头、BasicAuth |
+| 反向代理 | 域名 + 路径路由、多上游轮询、WebSocket、**TLS SNI 多证书**、安全组接入、自定义请求头 |
+| Web 服务 | 静态站点、**目录列表**、301/302 重定向、自定义响应头、BasicAuth、**HTTPS**、访问日志 |
 | URL 重写 | 路径重写、Header 改写、重定向，作用于反代路由之前 |
-| DDNS | 11 家厂商原生签名：阿里云、DNSPod、Cloudflare、华为云、Porkbun、GoDaddy、Dynv6、DuckDNS、No-IP、NameSilo、自定义 Callback |
+| DDNS | 12 家厂商原生签名：阿里云、DNSPod、Cloudflare、华为云(SDK-HMAC-SHA256)、百度云(bce-auth-v1)、Porkbun、GoDaddy、Dynv6、DuckDNS、No-IP、NameSilo、自定义 Callback |
 | SSL 证书 | 证书私钥管理，供后台与反代使用 |
 | STUN 穿透 | 内网端口打洞，获取公网映射 |
 | 网络工具 | Ping、DNS 查询、TCP 端口探测、HTTP 探测、本机网卡信息 |
@@ -213,8 +213,33 @@ lucky-rs [-p 管理端口] [-c 配置文件]
 - FTP / WebDAV / 文件浏览器均做根目录限制与符号链接校验，`..` 无法跳出
 - 配置备份导出时管理员口令自动脱敏为 `******`
 - WAF 对 URL 做双重解码后再匹配，避免 `%252e%252e` 这类绕过
+- WAF 支持 URL 长度与请求体大小限制（`MaxURLBytes` / `MaxBodyMB`）
+- 文件浏览器开启 BasicAuth 后强制校验，配了鉴权但没配用户会直接拒绝服务
+- WebDAV 删除操作同样校验只读/写权限
+- 反向代理的请求/响应头处理不做 `unwrap`，非法头只会被跳过而不会让进程退出
+- API Token 使用常量时间比较，过期日期按年月日数值判定
+- 管理后台的健康检查在 `/api/status` 返回真实的 CPU、内存与线程数
 
 发现安全问题请开 Issue 或私下联系维护者，不要公开利用细节。
+
+---
+
+## 质量与验证
+
+这个项目在发布前做过一轮针对性审计，修掉的问题包括：
+
+| 类别 | 处理 |
+|---|---|
+| 认证链路 | Passkey 校验通过后签发令牌（此前只返回 `ret:0`，指纹登录根本进不去） |
+| 文件服务 | 文件浏览器 BasicAuth 强制生效；WebDAV `DELETE` 校验写权限 |
+| 稳定性 | 反代请求/响应头不再 `unwrap`（`panic=abort` 下会直接杀进程） |
+| 并发 | TCP 连接限流改用 CAS；UDP 会话计数正确递减，不再只增不减 |
+| 热路径 | CIDR 黑白名单解析结果缓存，不再每请求重新解析 |
+| 正确性 | 飞书签名算法修正；cron 支持 `@daily` 等宏且 day/weekday 为「或」语义 |
+| 可观测 | `/api/status` 返回真实 CPU/内存/线程数；日志接口支持 `since` 增量拉取 |
+| 配置生效 | 安全组、Web 服务 TLS/目录列表/访问日志、终端只读模式、WAF 长度限制等此前「能填不生效」的字段已接线 |
+
+验证方式：接口全量回归（16 个管理接口 + 5 种网络工具）、真实转发/反代/静态站/WebDAV/文件浏览/DLNA 端到端请求、伪造非法头确认进程不崩、配置写入-读回往返、路径穿越与未授权访问尝试。
 
 ---
 
@@ -222,9 +247,11 @@ lucky-rs [-p 管理端口] [-c 配置文件]
 
 - 与 Lucky 1.4.10 **之后**的闭源版本无法 1:1 复刻，部分新界面功能没有对应实现
 - Rclone / Docker / Samba / Cloudflared / FRP / ACME 采用「进程托管 + 命令行调用」，需要宿主机装好对应程序
-- Passkey 为简化版 WebAuthn 流程
-- 华为云目前走通用 AK/SK 模板，未做官方签名算法
+- Passkey 为简化版 WebAuthn 流程（签名校验后签发登录令牌，可用）
 - UPnP / NAT-PMP 自动端口映射、SMTP 邮件通知尚未实现
+- WAF 为内置规则集，不是 OWASP CRS / Coraza 那种工业级引擎
+- 没有 IP 地理位置库，IP 过滤仅支持 CIDR
+- 反代上游固定 HTTP/1.1，暂不支持 h2c
 
 ---
 

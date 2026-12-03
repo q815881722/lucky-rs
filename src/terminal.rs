@@ -67,9 +67,12 @@ async fn terminal_session(stream: tokio::net::TcpStream, cfg: Arc<TerminalConfig
     while let Some(msg) = source.next().await {
         match msg {
             Ok(Message::Binary(b)) => {
+                // 只读模式：丢弃所有输入，只保留输出（此前 ReadOnlyMode 配置项完全没实现）
+                if cfg.ReadOnlyMode { continue; }
                 if let Some(s) = stdin.as_mut() { let _ = s.write_all(&b).await; }
             }
             Ok(Message::Text(t)) => {
+                if cfg.ReadOnlyMode { continue; }
                 if let Some(s) = stdin.as_mut() { let _ = s.write_all(t.as_bytes()).await; }
             }
             Ok(Message::Close(_)) => break,

@@ -52,14 +52,49 @@ fn field_match(field: &str, value: u32) -> bool {
     false
 }
 
+/// 常用宏（@daily 等）展开为标准 5 段表达式
+fn expand_macro(expr: &str) -> Option<&'static str> {
+    match expr.trim().to_ascii_lowercase().as_str() {
+        "@yearly" | "@annually" => Some("0 0 1 1 *"),
+        "@monthly" => Some("0 0 1 * *"),
+        "@weekly" => Some("0 0 * * 0"),
+        "@daily" | "@midnight" => Some("0 0 * * *"),
+        "@hourly" => Some("0 * * * *"),
+        _ => None,
+    }
+}
+
 pub fn cron_match(expr: &str, now: &chrono::DateTime<Local>) -> bool {
+    let raw = expr.trim();
+    let expr = expand_macro(raw).unwrap_or(raw);
     let f: Vec<&str> = expr.split_whitespace().collect();
-    if f.len() != 5 { return false; }
-    field_match(f[0], now.minute())
-        && field_match(f[1], now.hour())
-        && field_match(f[2], now.day())
-        && field_match(f[3], now.month())
-        && field_match(f[4], now.weekday().num_days_from_sunday())
+    // 兼容 6 段（带秒）写法：秒位必须为 0 或 * 才按分钟粒度处理
+    let f: Vec<&str> = match f.len() {
+        6 => {
+            if !(f[0] == "0" || f[0] == "*") { return false; }
+            f[1..].to_vec()
+        }
+        5 => f,
+        _ => return false,
+    };
+    if !field_match(f[0], now.minute())
+        || !field_match(f[1], now.hour())
+        || !field_match(f[3], now.month())
+    {
+        return false;
+    }
+    // 标准 cron 语义：day 与 weekday 都受限时取「或」，只写一个时按「与」处理。
+    // 此前两者恒为 AND，`0 0 1 * 1` 会变成「每月 1 号且是周一」。
+    let dom_restricted = f[2] != "*";
+    let dow_restricted = f[4] != "*";
+    let dom_ok = field_match(f[2], now.day());
+    let dow_ok = field_match(f[4], now.weekday().num_days_from_sunday());
+    match (dom_restricted, dow_restricted) {
+        (true, true) => dom_ok || dow_ok,
+        (true, false) => dom_ok,
+        (false, true) => dow_ok,
+        (false, false) => true,
+    }
 }
 
 pub async fn run_task(t: &CronTask) -> String {

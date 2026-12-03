@@ -15,6 +15,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 type RBody = http_body_util::combinators::BoxBody<Bytes, io::Error>;
@@ -122,19 +123,106 @@ async fn serve(svc: WebService, state: Arc<AppState>, cancel: CancellationToken)
     };
     let listener = match TcpListener::from_std(sock.into()) { Ok(l) => l, Err(_) => return };
     state.logs.push("info", format!("Web服务[{}]已监听 {} ({})", svc.Name, addr, svc.ServiceType));
+    // Web 服务此前从不建 TLS，EnableTLS 勾了也没用
+    let tls_acceptor = if svc.EnableTLS {
+        let certs = state.config().SSLCertficateList.clone();
+        match crate::reverseproxy::admin_tls_config(&certs) {
+            Some(c) => Some(TlsAcceptor::from(c)),
+            None => {
+                state.logs.push("warn", format!("Web服务[{}] 已启用 TLS 但没有可用证书，已按 HTTP 启动", svc.Name));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let svc = Arc::new(svc);
     let client = reqwest::Client::builder().pool_max_idle_per_host(1024).build().unwrap_or_default();
     loop {
         let accept = tokio::select! { _ = cancel.cancelled() => break, r = listener.accept() => r };
         let (stream, _) = match accept { Ok(v) => v, Err(_) => continue };
         let s = svc.clone(); let st = state.clone(); let c = client.clone();
+        let acc = tls_acceptor.clone();
         tokio::spawn(async move {
-            let f = hyper::service::service_fn(move |req: Request<Incoming>| {
-                handle(req, s.clone(), st.clone(), c.clone())
-            });
-            let _ = auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), f).await;
+            match acc {
+                Some(a) => {
+                    if let Ok(tls_stream) = a.accept(stream).await {
+                        let f = hyper::service::service_fn(move |req: Request<Incoming>| {
+                            handle(req, s.clone(), st.clone(), c.clone())
+                        });
+                        let _ = auto::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls_stream), f).await;
+                    }
+                }
+                None => {
+                    let f = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        handle(req, s.clone(), st.clone(), c.clone())
+                    });
+                    let _ = auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), f).await;
+                }
+            }
         });
     }
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn url_encode_path(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// 目录列表页（此前 ListDirectory 配置项没有实现，勾了也只会 404）
+fn dir_listing(dir: &Path, url_path: &str) -> Response<RBody> {
+    let mut items: Vec<(String, bool, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let md = e.metadata().ok();
+            items.push((
+                name,
+                md.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                md.map(|m| m.len()).unwrap_or(0),
+            ));
+        }
+    }
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+
+    let mut html = String::from(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+    );
+    html.push_str("<title>Index of ");
+    html.push_str(&html_escape(url_path));
+    html.push_str("</title><style>body{font-family:system-ui,-apple-system,sans-serif;margin:32px;line-height:2;color:#1b2330}");
+    html.push_str("a{color:#4f6ef7;text-decoration:none}a:hover{text-decoration:underline}td{padding-right:24px}td.s{color:#7a869a;text-align:right}</style>");
+    html.push_str("<h3>目录：");
+    html.push_str(&html_escape(url_path));
+    html.push_str("</h3><table>");
+    if url_path != "/" {
+        html.push_str("<tr><td><a href=\"../\">../</a></td><td class=\"s\"></td></tr>");
+    }
+    for (name, is_dir, size) in items {
+        let base = if url_path.ends_with('/') { url_path.to_string() } else { format!("{url_path}/") };
+        let href = format!("{base}{}", url_encode_path(&name));
+        html.push_str(&format!(
+            "<tr><td><a href=\"{}\">{}{}</a></td><td class=\"s\">{}</td></tr>",
+            html_escape(&href),
+            html_escape(&name),
+            if is_dir { "/" } else { "" },
+            if is_dir { String::new() } else { format!("{} B", size) }
+        ));
+    }
+    html.push_str("</table>");
+    resp(200, Bytes::from(html), "text/html; charset=utf-8")
 }
 
 async fn handle(req: Request<Incoming>, svc: Arc<WebService>, state: Arc<AppState>, client: reqwest::Client)
@@ -146,6 +234,8 @@ async fn handle(req: Request<Incoming>, svc: Arc<WebService>, state: Arc<AppStat
             .body(Full::<Bytes>::new(Bytes::from_static(b"Unauthorized")).map_err(|e| match e {}).boxed()).unwrap());
     }
     let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let started = std::time::Instant::now();
     let query = req.uri().query().unwrap_or("").to_string();
     let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if !svc.Domain.is_empty() && !svc.Domain.split(',').any(|d| d.trim().eq_ignore_ascii_case(host.split(':').next().unwrap_or(""))) {
@@ -154,7 +244,7 @@ async fn handle(req: Request<Incoming>, svc: Arc<WebService>, state: Arc<AppStat
     for h in &svc.CustomHeaders {
         if let Some((k, v)) = h.split_once(':') { let _ = (k, v); }
     }
-    match svc.ServiceType.as_str() {
+    let out = match svc.ServiceType.as_str() {
         "redirect" => {
             let sep = if svc.RedirectURL.contains('?') { "&" } else { "?" };
             let target = if query.is_empty() { svc.RedirectURL.clone() } else { format!("{}{}{}", svc.RedirectURL, sep, query) };
@@ -194,8 +284,15 @@ async fn handle(req: Request<Incoming>, svc: Arc<WebService>, state: Arc<AppStat
         _ => {
             let mut p = safe_join(&svc.Root, &path).unwrap_or_default();
             if p.is_dir() || path.ends_with('/') {
-                let idx = if svc.Index.is_empty() { "index.html" } else { &svc.Index };
-                p = p.join(idx);
+                let idx = if svc.Index.is_empty() { "index.html".to_string() } else { svc.Index.clone() };
+                let candidate = p.join(&idx);
+                if candidate.is_file() {
+                    p = candidate;
+                } else if svc.ListDirectory {
+                    return Ok(dir_listing(&p, &path));
+                } else {
+                    p = candidate;
+                }
             }
             match tokio::fs::read(&p).await {
                 Ok(bytes) => {
@@ -210,5 +307,13 @@ async fn handle(req: Request<Incoming>, svc: Arc<WebService>, state: Arc<AppStat
                 Err(_) => Ok(resp(404, Bytes::from_static(b"404 Not Found"), "text/plain")),
             }
         }
+    };
+    if svc.EnableAccessLog {
+        let status = out.as_ref().map(|r| r.status().as_u16()).unwrap_or(500);
+        state.logs.push(
+            "access",
+            format!("web[{}] {} {} status={} {}ms", svc.Name, method, path, status, started.elapsed().as_millis()),
+        );
     }
+    out
 }

@@ -1,5 +1,5 @@
 //! DDNS 厂商原生 API：阿里云 / DNSPod(腾讯云) / Cloudflare / Porkbun / GoDaddy /
-//! Dynv6 / DuckDNS / No-IP / 华为云(模板回调) / 自定义 Callback。
+//! Dynv6 / DuckDNS / No-IP / NameSilo / 华为云(SDK-HMAC-SHA256) / 百度云(bce-auth-v1) / 自定义 Callback。
 //! 全部走 reqwest 异步客户端，不引入额外 crate；SHA1/HMAC-SHA1 为内联实现。
 use crate::config::DDNSTask;
 use base64::Engine;
@@ -15,7 +15,8 @@ pub fn list() -> Value {
         {"id":"aliyun","name":"阿里云云解析 DNS","fields":["ID","Secret"],"hint":"AccessKey ID / AccessKey Secret，RPC HMAC-SHA1 签名"},
         {"id":"dnspod","name":"腾讯云 DNSPod","fields":["ID","Secret"],"hint":"DNSPod API Token，格式 ID,Token 或直接填 ID 与 Token"},
         {"id":"cloudflare","name":"Cloudflare","fields":["Secret"],"hint":"API Token（需 Zone:DNS 编辑权限），ID 可填邮箱备用"},
-        {"id":"huaweicloud","name":"华为云解析 DNS","fields":["ID","Secret","URL"],"hint":"使用 AK/SK 时请在 URL 填写华为云 API 回调模板"},
+        {"id":"huaweicloud","name":"华为云解析 DNS","fields":["ID","Secret"],"hint":"AccessKey ID / Secret AccessKey，SDK-HMAC-SHA256 原生签名"},
+        {"id":"baiducloud","name":"百度云 DNS","fields":["ID","Secret"],"hint":"AccessKey ID / Secret Access Key，bce-auth-v1 原生签名"},
         {"id":"porkbun","name":"Porkbun","fields":["ID","Secret"],"hint":"API Key / Secret API Key"},
         {"id":"godaddy","name":"GoDaddy","fields":["ID","Secret"],"hint":"SSO Key / Secret"},
         {"id":"dynv6","name":"Dynv6","fields":["Secret"],"hint":"HTTP Token"},
@@ -39,6 +40,7 @@ fn provider_of(task: &DDNSTask) -> String {
         ("porkbun", "porkbun"), ("godaddy", "godaddy"),
         ("dynv6", "dynv6"), ("duckdns", "duckdns"), ("noip", "no-ip"), ("noip", "noip"),
         ("namesilo", "namesilo"),
+        ("baiducloud", "百度"), ("baiducloud", "baidu"),
     ];
     for (id, kw) in table {
         if n.contains(kw) { return id.to_string(); }
@@ -148,6 +150,325 @@ fn utc_now() -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, sod/3600, (sod%3600)/60, sod%60)
 }
 
+fn hex_lower(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{:02x}", x));
+    }
+    s
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    hex_lower(&h.finalize())
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(key) {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
+    mac.update(msg);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// RFC3986 严格转义（华为云/百度云签名要求，字符集与 query 编码不同）
+fn rfc3986(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// 华为云 AK/SK 签名：SDK-HMAC-SHA256
+/// 参照 huaweicloud API Gateway 规范，CanonicalRequest 含 method/uri/query/headers/signedHeaders/payloadHash。
+fn huawei_sign(method: &str, url: &str, body: &[u8], ak: &str, sk: &str) -> Option<(String, String)> {
+    let u = url::Url::parse(url).ok()?;
+    let host = u.host_str()?.to_string();
+    // 规范 URI：路径逐段转义并保证以 / 结尾
+    let mut canon_uri = String::new();
+    for seg in u.path().split('/') {
+        canon_uri.push('/');
+        canon_uri.push_str(&rfc3986(seg));
+    }
+    if !canon_uri.ends_with('/') {
+        canon_uri.push('/');
+    }
+    // 规范查询串：按 key 排序
+    let mut pairs: Vec<(String, String)> = u
+        .query_pairs()
+        .map(|(k, v)| (rfc3986(&k), rfc3986(&v)))
+        .collect();
+    pairs.sort();
+    let canon_query = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let x_date = utc_now_stamp()?; // YYYYMMDDTHHMMSSZ
+    let signed_headers = "content-type;host;x-sdk-date";
+    let canon_headers = format!(
+        "content-type:application/json\nhost:{host}\nx-sdk-date:{x_date}\n"
+    );
+    let payload_hash = sha256_hex(body);
+    let canonical_request = format!(
+        "{method}\n{canon_uri}\n{canon_query}\n{canon_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let string_to_sign = format!(
+        "SDK-HMAC-SHA256\n{x_date}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+    let signature = hex_lower(&hmac_sha256(sk.as_bytes(), string_to_sign.as_bytes()));
+    let auth = format!(
+        "SDK-HMAC-SHA256 Access={ak}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    Some((x_date, auth))
+}
+
+fn utc_now_stamp() -> Option<String> {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let days = (secs / 86400) as i64;
+    let sod = secs % 86400;
+    let (mut y, mut m, mut d) = (1970i64, 1i64, 1i64);
+    let mut left = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let yd = if leap { 366 } else { 365 };
+        if left < yd { break; }
+        left -= yd; y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let md = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for (i, v) in md.iter().enumerate() {
+        if left < *v { m = i as i64 + 1; d = left + 1; break; }
+        left -= *v;
+    }
+    Some(format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        y, m, d, sod / 3600, (sod % 3600) / 60, sod % 60
+    ))
+}
+
+/* ---------------- 华为云 ---------------- */
+async fn huaweicloud(
+    client: &reqwest::Client,
+    ak: &str,
+    sk: &str,
+    root: &str,
+    sub: &str,
+    ip: &str,
+    rtype: &str,
+    ttl: &str,
+) -> bool {
+    if ak.is_empty() || sk.is_empty() {
+        return false;
+    }
+    let fqdn = if sub == "@" || sub.is_empty() { root.to_string() } else { format!("{sub}.{root}") };
+    let ttl_v: u64 = ttl.parse().unwrap_or(300).max(1);
+
+    let send = |method: &'static str, url: String, body: Vec<u8>| {
+        let c = client.clone();
+        let ak_s = ak.to_string();
+        let sk_s = sk.to_string();
+        async move {
+            let (x_date, auth) = match huawei_sign(method, &url, &body, &ak_s, &sk_s) {
+                Some(v) => v,
+                None => return (0u16, String::new()),
+            };
+            let req = c
+                .request(method.parse().unwrap_or(reqwest::Method::GET), &url)
+                .header("content-type", "application/json")
+                .header("x-sdk-date", x_date)
+                .header("authorization", auth);
+            let req = if body.is_empty() { req } else { req.body(body) };
+            match req.send().await {
+                Ok(r) => text_of(r).await,
+                Err(_) => (0, String::new()),
+            }
+        }
+    };
+
+    // 1. 查询是否已有同名记录
+    let list_url = format!(
+        "https://dns.myhuaweicloud.com/v2/recordsets?type={}&name={}",
+        rfc3986(rtype),
+        rfc3986(&fqdn)
+    );
+    let (code, text) = send("GET", list_url, Vec::new()).await;
+    if code != 200 {
+        return false;
+    }
+    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+    let existing = v["recordsets"].as_array().and_then(|a| {
+        a.iter()
+            .find(|r| r["name"].as_str().map(|n| n.trim_end_matches('.') == fqdn).unwrap_or(false))
+            .map(|r| {
+                (
+                    r["zone_id"].as_str().unwrap_or("").to_string(),
+                    r["id"].as_str().unwrap_or("").to_string(),
+                )
+            })
+    });
+
+    match existing {
+        // 2a. 已有记录 -> PUT 更新
+        Some((zone_id, record_id)) => {
+            let body = json!({"records":[ip],"ttl":ttl_v}).to_string();
+            let url = format!(
+                "https://dns.myhuaweicloud.com/v2/zones/{zone_id}/recordsets/{record_id}"
+            );
+            let (code, _) = send("PUT", url, body.into_bytes()).await;
+            code == 200
+        }
+        // 2b. 无记录 -> 先找 zone 再 POST 新增
+        None => {
+            let zone_url = format!("https://dns.myhuaweicloud.com/v2/zones?name={}", rfc3986(root));
+            let (code, text) = send("GET", zone_url, Vec::new()).await;
+            if code != 200 {
+                return false;
+            }
+            let zv: Value = serde_json::from_str(&text).unwrap_or_default();
+            let zone_id = zv["zones"]
+                .as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .find(|z| z["name"].as_str().map(|n| n.trim_end_matches('.') == root).unwrap_or(false))
+                        .or_else(|| a.first())
+                })
+                .and_then(|z| z["id"].as_str())
+                .map(|s| s.to_string());
+            let zone_id = match zone_id {
+                Some(v) => v,
+                None => return false,
+            };
+            let body = json!({
+                "name": format!("{fqdn}."),
+                "type": rtype,
+                "ttl": ttl_v,
+                "records": [ip]
+            })
+            .to_string();
+            let url = format!("https://dns.myhuaweicloud.com/v2/zones/{zone_id}/recordsets");
+            let (code, _) = send("POST", url, body.into_bytes()).await;
+            code == 200 || code == 201 || code == 202
+        }
+    }
+}
+
+/* ---------------- 百度云 ---------------- */
+async fn baiducloud(
+    client: &reqwest::Client,
+    ak: &str,
+    sk: &str,
+    root: &str,
+    sub: &str,
+    ip: &str,
+    rtype: &str,
+    ttl: &str,
+) -> bool {
+    if ak.is_empty() || sk.is_empty() {
+        return false;
+    }
+    let endpoint = "https://bcd.baidubce.com";
+    let host = "bcd.baidubce.com";
+    let ttl_v: u64 = ttl.parse().unwrap_or(300).max(1);
+    let sub_domain = if sub == "@" || sub.is_empty() { root.to_string() } else { format!("{sub}.{root}") };
+
+    // bce-auth-v1/{ak}/{timestamp}/{expire} + HMAC(secret, prefix) 再 HMAC 规范请求
+    let send = |path: &'static str, body: Value| {
+        let c = client.clone();
+        let ak_s = ak.to_string();
+        let sk_s = sk.to_string();
+        let body_s = body.to_string();
+        async move {
+            let ts = match utc_now_stamp() {
+                Some(v) => v,
+                None => return (0u16, String::new()),
+            };
+            // 百度要求 2006-01-02T15:04:05Z 格式
+            let ts_fmt = format!(
+                "{}-{}-{}T{}:{}:{}Z",
+                &ts[0..4], &ts[4..6], &ts[6..8], &ts[9..11], &ts[11..13], &ts[13..15]
+            );
+            let prefix = format!("bce-auth-v1/{ak_s}/{ts_fmt}/1800");
+            let signing_key = hex_lower(&hmac_sha256(sk_s.as_bytes(), prefix.as_bytes()));
+            let canonical = format!("POST
+{path}
+
+host:{host}");
+            let signature = hex_lower(&hmac_sha256(signing_key.as_bytes(), canonical.as_bytes()));
+            let auth = format!("{prefix}/host/{signature}");
+            match c
+                .post(format!("{endpoint}{path}"))
+                .header("host", host)
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .body(body_s)
+                .send()
+                .await
+            {
+                Ok(r) => text_of(r).await,
+                Err(_) => (0, String::new()),
+            }
+        }
+    };
+
+    // 1. 列出解析记录
+    let (code, text) = send(
+        "/v1/domain/resolve/list",
+        json!({"domain": root, "pageNum": 1, "pageSize": 1000}),
+    )
+    .await;
+    if code != 200 {
+        return false;
+    }
+    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+    let found = v["result"].as_array().and_then(|a| {
+        a.iter()
+            .find(|r| {
+                r["domain"].as_str().map(|d| d.trim_end_matches('.') == sub_domain).unwrap_or(false)
+            })
+            .cloned()
+    });
+
+    match found {
+        // 2a. 更新
+        Some(rec) => {
+            let body = json!({
+                "recordId": rec["recordId"],
+                "domain": rec["domain"],
+                "view": rec["view"],
+                "rdType": rtype,
+                "ttl": rec["ttl"].as_u64().unwrap_or(ttl_v),
+                "rdata": ip,
+                "zoneName": rec["zoneName"]
+            });
+            let (code, _) = send("/v1/domain/resolve/edit", body).await;
+            code == 200
+        }
+        // 2b. 新增
+        None => {
+            let body = json!({
+                "domain": sub_domain,
+                "rdType": rtype,
+                "ttl": ttl_v,
+                "rdata": ip,
+                "zoneName": root
+            });
+            let (code, _) = send("/v1/domain/resolve/add", body).await;
+            code == 200
+        }
+    }
+}
+
 async fn text_of(resp: reqwest::Response) -> (u16, String) {
     let s = resp.status().as_u16();
     let t = resp.text().await.unwrap_or_default();
@@ -177,6 +498,8 @@ pub async fn update(
         "duckdns" => duckdns(client, id, domain, ip).await,
         "noip" => noip(client, id, secret, domain, ip).await,
         "namesilo" => namesilo(client, secret, &root, &sub, ip, rtype, ttl).await,
+        "huaweicloud" => huaweicloud(client, id, secret, &root, &sub, ip, rtype, ttl).await,
+        "baiducloud" => baiducloud(client, id, secret, &root, &sub, ip, rtype, ttl).await,
         _ => return None,
     };
     Some(res)

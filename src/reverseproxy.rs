@@ -1,6 +1,6 @@
 //! HTTP/HTTPS 反向代理：域名 + 路径路由、多上游轮询、IP/UA/BasicAuth 过滤、流式转发。
 use crate::config::{AppState, ReverseProxyRule, SSLCertficate, SubRule};
-use crate::netutil::{bind_socket, client_ip, parse_cidrs};
+use crate::netutil::{bind_socket, client_ip, parse_cidrs_cached};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::StreamExt;
@@ -102,31 +102,46 @@ pub fn admin_tls_config(certs: &[SSLCertficate]) -> Option<Arc<tokio_rustls::rus
 }
 
 fn build_tls(certs: &[SSLCertficate]) -> Option<Arc<tokio_rustls::rustls::ServerConfig>> {
-    let mut chain = Vec::new();
-    let mut key = None;
+    use base64::Engine;
+    use rustls::server::ResolvesServerCertUsingSni;
+    use rustls::sign::CertifiedKey;
+
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut resolver = ResolvesServerCertUsingSni::new();
+    let mut fallback: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> = None;
+    let mut added = 0usize;
+
     for c in certs.iter().filter(|c| c.Enable) {
-        use base64::Engine;
-        let engine = base64::engine::general_purpose::STANDARD;
-        let cert_der = engine.decode(c.CertBase64.trim()).ok()?;
-        let key_der = engine.decode(c.KeyBase64.trim()).ok()?;
+        let cert_der = match engine.decode(c.CertBase64.trim()) { Ok(v) => v, Err(_) => continue };
+        let key_der = match engine.decode(c.KeyBase64.trim()) { Ok(v) => v, Err(_) => continue };
         let mut cursor = io::Cursor::new(cert_der);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cursor).collect::<Result<_, _>>().ok()?;
-        if certs.is_empty() {
-            continue;
-        }
+        let chain: Vec<CertificateDer<'static>> =
+            match rustls_pemfile::certs(&mut cursor).collect::<Result<_, _>>() { Ok(v) => v, Err(_) => continue };
+        if chain.is_empty() { continue; }
         let mut kc = io::Cursor::new(key_der);
-        if let Some(k) = rustls_pemfile::private_key(&mut kc).ok().flatten() {
-            chain = certs;
-            key = Some(k);
-            break;
+        let key = match rustls_pemfile::private_key(&mut kc) { Ok(Some(k)) => k, _ => continue };
+
+        if fallback.is_none() {
+            fallback = Some((chain.clone(), key.clone_key()));
+        }
+        // 按 SNI 分发：每个证书只服务自己配置的域名，之前所有 HTTPS 站点共用第一张证书
+        let signing = match tokio_rustls::rustls::crypto::ring::sign::any_supported_type(&key) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let certified = Arc::new(CertifiedKey::new(chain, signing));
+        for d in c.Domains.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+            if resolver.add(d, (*certified).clone()).is_ok() { added += 1; }
         }
     }
-    let key: PrivateKeyDer<'static> = key?;
-    let cfg = tokio_rustls::rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .ok()?;
-    Some(Arc::new(cfg))
+
+    let builder = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth();
+    if added > 0 {
+        return Some(Arc::new(builder.with_cert_resolver(Arc::new(resolver))));
+    }
+    // 没有任何域名标注时退回单证书，保证老配置仍可用
+    let (chain, key) = fallback?;
+    Some(Arc::new(builder.with_single_cert(chain, key).ok()?))
 }
 
 async fn run_rule(
@@ -279,20 +294,24 @@ async fn handle(
         return Ok(text_response(200, sub.RobotTxt.clone(), &[]));
     }
 
-    let trusted = parse_cidrs(&sub.TrustedCIDRsStrList);
+    let trusted = parse_cidrs_cached(&sub.TrustedCIDRsStrList);
     let real_ip = client_ip(remote_ip, &headers, &trusted, &sub.RemoteIPHeaders);
-    let whitelist: Vec<ipnet::IpNet> = cfg
-        .WhiteListConfigure
-        .WhiteList
-        .iter()
-        .filter_map(|i| i.IP.parse().ok())
-        .collect();
-    let blacklist: Vec<ipnet::IpNet> = cfg
-        .BlackListConfigure
-        .BlackList
-        .iter()
-        .filter_map(|i| i.IP.parse().ok())
-        .collect();
+    let wl_items: Vec<String> = cfg.WhiteListConfigure.WhiteList.iter().map(|i| i.IP.clone()).collect();
+    let bl_items: Vec<String> = cfg.BlackListConfigure.BlackList.iter().map(|i| i.IP.clone()).collect();
+    let whitelist = parse_cidrs_cached(&wl_items);
+    let blacklist = parse_cidrs_cached(&bl_items);
+
+    // 安全组：此前 SafeGroupList 只在增删查里出现，反代从不引用，等于死配置
+    if !sub.SafeGroupKey.is_empty() {
+        if let Some(g) = cfg.SafeGroupList.iter().find(|g| g.Enable && g.Key == sub.SafeGroupKey) {
+            let nets = parse_cidrs_cached(&g.CIDRs);
+            let hit = nets.iter().any(|n| n.contains(&real_ip));
+            let deny = if g.Mode.as_str() == "allow" { !hit } else { hit };
+            if deny {
+                return Ok(text_response(403, "Forbidden", &[]));
+            }
+        }
+    }
     match sub.SafeIPMode.as_str() {
         "whitelist" if !whitelist.iter().any(|n| n.contains(&real_ip)) => {
             return Ok(text_response(403, "Forbidden", &[]));
@@ -361,7 +380,10 @@ async fn handle(
         if matches!(lower.as_str(), "host" | "connection" | "content-length" | "transfer-encoding" | "accept-encoding") {
             continue;
         }
-        upstream = upstream.header(HeaderName::from_bytes(k.as_bytes()).unwrap(), v.as_str());
+        // 非法头名直接跳过：unwrap 在 panic=abort 下会直接杀掉整个进程
+        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v.as_str())) {
+            upstream = upstream.header(name, val);
+        }
     }
     for (k, v) in &extra_headers {
         if let Ok(name) = HeaderName::from_bytes(k.as_bytes()) {
@@ -389,10 +411,16 @@ async fn handle(
         if matches!(lower.as_str(), "connection" | "transfer-encoding" | "content-length") {
             continue;
         }
-        builder = builder.header(HeaderName::from_bytes(k.as_str().as_bytes()).unwrap(), HeaderValue::from_bytes(v.as_bytes()).unwrap());
+        // 上游响应头可能含非法字节（恶意上游/中间设备），绝不能 unwrap
+        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_str().as_bytes()), HeaderValue::from_bytes(v.as_bytes())) {
+            builder = builder.header(name, val);
+        }
     }
     let stream = upstream_resp.bytes_stream().map(|r| r.map_err(io::Error::other).map(Frame::data));
-    let resp = builder.body(BodyExt::boxed(StreamBody::new(stream))).unwrap();
+    let resp = match builder.body(BodyExt::boxed(StreamBody::new(stream))) {
+        Ok(r) => r,
+        Err(_) => return Ok(text_response(502, "Bad Gateway", &[])),
+    };
 
     if sub.EnableAccessLog {
         state.logs.push(

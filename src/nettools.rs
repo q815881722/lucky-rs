@@ -26,9 +26,18 @@ pub async fn run(kind: &str, target: &str, port: u16, count: u32) -> Value {
 
 async fn ping(host: &str, count: u32) -> Value {
     if host.is_empty() { return json!({"ok":false,"output":"请输入主机地址"}); }
-    let out = tokio::process::Command::new("ping")
-        .args(["-c", &count.to_string(), "-W", "1", "-n", host])
-        .output().await;
+    let c = count.to_string();
+    // 参数是平台相关的：此前写死 Linux 语法，Windows / 精简容器下直接失败
+    let mut cmd = tokio::process::Command::new("ping");
+    #[cfg(windows)]
+    {
+        cmd.args(["-n", &c, "-w", "1000", host]);
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.args(["-c", &c, "-W", "1", "-n", host]);
+    }
+    let out = cmd.output().await;
     match out {
         Ok(o) => {
             let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));

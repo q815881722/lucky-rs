@@ -101,11 +101,30 @@ fn make_token(state: &AppState, account: &str, loginkey: &str) -> String {
 fn verify_token_or_api(state: &AppState, token: &str) -> bool {
     if verify_token(state, token) { return true; }
     if token.is_empty() { return false; }
-    let today = Local::now().format("%Y-%m-%d").to_string();
     state.config().ApiTokenList.iter().any(|t| {
-        t.Enable && !t.Token.is_empty() && t.Token == token
-            && (t.ExpireAt.is_empty() || t.ExpireAt.as_str() >= today.as_str())
+        t.Enable && !t.Token.is_empty() && ct_eq(&t.Token, token) && !token_expired(&t.ExpireAt)
     })
+}
+
+/// 过期判断：按年月日数值比较，兼容 `2026-1-1` 与 `2026-01-01` 两种写法
+/// （此前直接做字符串比较，`2026-1-1` 会被判成未过期）。
+fn token_expired(exp: &str) -> bool {
+    let exp = exp.trim();
+    if exp.is_empty() {
+        return false;
+    }
+    let mut it = exp.split('-');
+    let y = it.next().and_then(|s| s.trim().parse::<i32>().ok());
+    let m = it.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let d = it.next().and_then(|s| s.trim().parse::<u32>().ok());
+    let (y, m, d) = match (y, m, d) {
+        (Some(y), Some(m), Some(d)) => (y, m, d),
+        _ => return false,
+    };
+    match chrono::NaiveDate::from_ymd_opt(y, m.clamp(1, 12), d.clamp(1, 31)) {
+        Some(v) => v < Local::now().date_naive(),
+        None => false,
+    }
 }
 
 fn verify_token(state: &AppState, token: &str) -> bool {
@@ -307,8 +326,13 @@ async fn dispatch(
         ("GET", "/api/status") => status(&state),
         ("GET", "/api/info") => info(&state),
         ("GET", "/api/logs") => {
-            let n = q(&pairs, "count").and_then(|s| s.parse().ok()).unwrap_or(200);
-            json_resp(200, json!({"ret":0,"logs":state.logs.latest(n),"logsCount":state.logs.total.load(Ordering::Relaxed)}))
+            if let Some(after) = q(&pairs, "since").and_then(|s| s.parse::<u64>().ok()) {
+                let (logs, last) = state.logs.since(after);
+                json_resp(200, json!({"ret":0,"logs":logs,"logsCount":last,"since":last}))
+            } else {
+                let n = q(&pairs, "count").and_then(|s| s.parse().ok()).unwrap_or(200);
+                json_resp(200, json!({"ret":0,"logs":state.logs.latest(n),"logsCount":state.logs.total.load(Ordering::Relaxed)}))
+            }
         }
         ("GET", "/api/baseconfigure") => json_resp(200, json!({"ret":0,"baseconfigure":state.config().BaseConfigure})),
         ("PUT", "/api/baseconfigure") => {
@@ -606,7 +630,22 @@ async fn dispatch(
         ("POST", "/api/passkey/login/finish") => {
             let s = session_of(&req);
             let v: Value = match parse_body(req).await { Ok(v) => v, Err(r) => return Ok(r) };
-            match security::passkey_login(passkey(), &s, &v, &state.config().PasskeyConfigure) { Ok(v) => json_resp(200, v), Err(e) => fail(&e) }
+            let verified = {
+                let cfg = state.config();
+                security::passkey_login(passkey(), &s, &v, &cfg.PasskeyConfigure)
+            };
+            match verified {
+                // 校验通过必须签发令牌，否则前端拿不到凭据，指纹登录等于不可用
+                Ok(_) => {
+                    let key = random_key(16);
+                    *state.login_key.write() = key.clone();
+                    let account = state.config().BaseConfigure.AdminAccount.clone();
+                    let token = make_token(&state, &account, &key);
+                    state.logs.push("info", "Passkey 登录成功");
+                    json_resp(200, json!({"ret":0,"msg":"验证成功","token":token}))
+                }
+                Err(e) => fail(&e),
+            }
         }
         ("GET", "/api/terminal/configure") => json_resp(200, json!({"ret":0,"configure":state.config().TerminalConfigure})),
         ("PUT", "/api/terminal/configure") => {
@@ -862,22 +901,96 @@ fn static_file(path: &str, req_headers: Option<&hyper::HeaderMap>) -> Response<R
         .unwrap()
 }
 
+/// 进程累计 CPU 时间（utime + stime，单位 tick）
+fn proc_cpu_ticks() -> u64 {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let rp = s.rfind(')')?;
+            let rest: Vec<&str> = s[rp + 2..].split_whitespace().collect();
+            // rest[0] 是第 3 个字段（state），utime/stime 是第 14/15 个字段
+            let ut: u64 = rest.get(11)?.parse().ok()?;
+            let st: u64 = rest.get(12)?.parse().ok()?;
+            Some(ut + st)
+        })
+        .unwrap_or(0)
+}
+
+/// 两次采样之间的 CPU 占用率（单核百分比，与 top 一致）
+fn process_cpu_percent() -> f64 {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST: OnceLock<Mutex<(u64, Instant)>> = OnceLock::new();
+    let ticks = proc_cpu_ticks();
+    let now = Instant::now();
+    let cell = LAST.get_or_init(|| Mutex::new((ticks, now)));
+    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let (last_ticks, last_at) = *g;
+    let dt = now.duration_since(last_at).as_secs_f64();
+    *g = (ticks, now);
+    if dt <= 0.001 || ticks < last_ticks {
+        return 0.0;
+    }
+    ((ticks - last_ticks) as f64 / 100.0) / dt * 100.0
+}
+
+fn mem_info() -> (u64, u64) {
+    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let pick = |prefix: &str| -> u64 {
+        s.lines()
+            .find(|l| l.starts_with(prefix))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    (pick("MemTotal:"), pick("MemAvailable:"))
+}
+
+fn thread_count() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Threads:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * MB;
+    let f = b as f64;
+    if f >= GB {
+        format!("{:.1} GB", f / GB)
+    } else {
+        format!("{:.0} MB", f / MB)
+    }
+}
+
 fn status(state: &AppState) -> Response<RBody> {
     let rss = std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|s| s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
         .map(|pages| pages * 4096)
         .unwrap_or(0);
+    // 之前这里全是硬编码的 "-" / "0.00%" / "0"，仪表盘一半数据是假的
+    let (total, avail) = mem_info();
+    let cpu = process_cpu_percent();
     let cfg = state.config();
     json_resp(200, json!({"ret":0,"data":{
-        "totleMem":"-","usedMem":"-","unusedMem":"-",
-        "processUsedMem":format!("{} B",rss),
-        "currentProcessUsedCPU":"0.00%",
-        "goroutine":"0",
+        "totleMem":fmt_bytes(total),
+        "usedMem":fmt_bytes(total.saturating_sub(avail)),
+        "unusedMem":fmt_bytes(avail),
+        "processUsedMem":fmt_bytes(rss),
+        "currentProcessUsedCPU":format!("{cpu:.2}%"),
+        "goroutine":thread_count().to_string(),
         "currentTCPConnections":state.tcp_conns.load(Ordering::Relaxed).to_string(),
         "currentUDPConnections":state.udp_sessions.load(Ordering::Relaxed).to_string(),
         "maxTCPConnections":cfg.PortForwardsConfigure.TCPPortforwardMaxConnections.to_string(),
-        "usedCPU":"0.00%",
+        "usedCPU":format!("{cpu:.2}%"),
         "runTime":Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         "httpRequests":state.http_requests.load(Ordering::Relaxed)
     }}))
@@ -893,11 +1006,18 @@ fn info(state: &AppState) -> Response<RBody> {
 
 fn portforwards(state: &AppState) -> Response<RBody> {
     let cfg = state.config();
-    let logs = state.logs.latest(64);
+    // 之前所有规则共用同一份全局日志，规则详情页日志是错的
+    let all = state.logs.latest(4096);
     let list: Vec<Value> = cfg
         .PortForwardsRuleList
         .iter()
         .map(|r| {
+            let logs: Vec<_> = all
+                .iter()
+                .filter(|l| !r.Key.is_empty() && l.content.contains(&r.Key))
+                .take(64)
+                .cloned()
+                .collect();
             json!({
                 "Name":r.Name,"Key":r.Key,"Enable":r.Enable,"ForwardTypes":r.ForwardTypes,
                 "ListenAddress":r.ListenAddress,"ListenPorts":r.ListenPorts,

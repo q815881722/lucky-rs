@@ -153,6 +153,8 @@ pub async fn acme_issue(task: &ACMETask, state: Arc<AppState>) -> Result<Value, 
             CertBase64: base64::engine::general_purpose::STANDARD.encode(cert),
             KeyBase64: base64::engine::general_purpose::STANDARD.encode(key),
             AddTime: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            // 自动把 ACME 任务里的域名绑到证书上，供 SNI 多证书分发使用
+            Domains: if task.Domains.is_empty() { vec![domain.clone()] } else { task.Domains.clone() },
         };
         state.update(|cfg| {
             if let Some(x) = cfg.ACMETaskList.iter_mut().find(|x| x.Key == task.Key) {

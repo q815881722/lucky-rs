@@ -71,6 +71,18 @@ async fn post_json(url: String, body: Value) -> bool {
     }
 }
 
+/// 飞书自定义机器人签名：HMAC-SHA256(key = "{ts}\n{secret}", msg = "") -> base64
+/// 与钉钉的参数位置相反。之前套用钉钉算法，配了密钥的飞书机器人必然报 19021 签名错误。
+fn feishu_sign(secret: &str) -> (String, String) {
+    let ts = chrono::Utc::now().timestamp().to_string();
+    let key = format!("{ts}\n{secret}");
+    let mut mac = match Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()) {
+        Ok(m) => m, Err(_) => return (ts, String::new()),
+    };
+    mac.update(b"");
+    (ts, b64(&mac.finalize().into_bytes()))
+}
+
 fn sign_ts(secret: &str) -> (String, String) {
     let ts = chrono::Utc::now().timestamp().to_string();
     let s = format!("{ts}\n{secret}");
@@ -109,7 +121,7 @@ async fn send_one(ch: &NotifyChannel, title: &str, text: &str, event: &str) -> b
             let url = format!("https://open.feishu.cn/open-apis/bot/v2/hook/{}", ch.Token);
             let mut body = json!({"msg_type":"text","content":{"text":content}});
             if !ch.Secret.is_empty() {
-                let (ts, sig) = sign_ts(&ch.Secret);
+                let (ts, sig) = feishu_sign(&ch.Secret);
                 body["timestamp"] = json!(ts);
                 body["sign"] = json!(sig);
             }

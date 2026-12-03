@@ -46,8 +46,16 @@ impl ForwardManager {
         let mut want: HashMap<String, (u64, PortForwardsRule, String, u16, Targets, RelayRuleOptions)> =
             HashMap::new();
 
-        if (cfg.PortForwardsConfigure.PortForwardsLimit as usize) >= cfg.PortForwardsRuleList.len() {
+        let pf_limit = cfg.PortForwardsConfigure.PortForwardsLimit as usize;
+        let mut pf_count = 0usize;
+        {
+            // 之前是「规则总数超上限就整块跳过」，加第 N+1 条规则会让所有转发同时停摆
             for rule in cfg.PortForwardsRuleList.iter().filter(|r| r.Enable) {
+                if pf_limit > 0 && pf_count >= pf_limit {
+                    self.state.logs.push("warn", format!("转发规则数超过上限 {pf_limit}，其余规则未生效"));
+                    break;
+                }
+                pf_count += 1;
                 let listens = parse_ports(&rule.ListenPorts);
                 let targets_ports = parse_ports(&rule.TargetPorts);
                 if listens.len() != targets_ports.len() {
@@ -173,7 +181,11 @@ async fn tcp_proxy(
     let resolved: Arc<tokio::sync::OnceCell<Vec<SocketAddr>>> = Arc::new(tokio::sync::OnceCell::new());
     let counter = Arc::new(AtomicUsize::new(0));
     let rr = Arc::new(AtomicUsize::new(0));
-    let global_limit = state.config().PortForwardsConfigure.TCPPortforwardMaxConnections as usize;
+    // 0 表示不限制；此前 0 会算成上限 0，导致所有连接被直接丢弃
+    let global_limit = match state.config().PortForwardsConfigure.TCPPortforwardMaxConnections as usize {
+        0 => usize::MAX,
+        v => v,
+    };
     let per_limit = if opts.SingleProxyMaxTCPConnections > 0 {
         opts.SingleProxyMaxTCPConnections as usize
     } else {
@@ -192,12 +204,17 @@ async fn tcp_proxy(
                 continue;
             }
         };
-        let cur = counter.load(Ordering::Relaxed);
-        if cur >= per_limit.min(global_limit) {
+        // load + fetch_add 不是原子操作，高并发下会突破上限，改用 CAS
+        let limit = per_limit.min(global_limit);
+        if counter
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                if cur >= limit { None } else { Some(cur + 1) }
+            })
+            .is_err()
+        {
             drop(client);
             continue;
         }
-        counter.fetch_add(1, Ordering::Relaxed);
         state.tcp_conns.fetch_add(1, Ordering::Relaxed);
         crate::traffic::conn(&rule_key);
 
@@ -433,18 +450,21 @@ async fn udp_proxy(
                 _ = cancel_gc.cancelled() => break,
                 _ = tick.tick() => {
                     let now = now_ms();
-                    sessions_gc.retain(|_, v| {
-                        let alive = now - v.last.load(Ordering::Relaxed) < 120_000;
-                        if !alive { v.cancel.cancel(); }
-                        alive
-                    });
+                    // 只取消、不在这里删除：由会话任务退出时统一 remove 并递减计数，
+                    // 两处都删会导致计数重复扣减或漏减（此前完全没有递减，计数只增不减）。
+                    for kv in sessions_gc.iter() {
+                        if now - kv.value().last.load(Ordering::Relaxed) >= 120_000 {
+                            kv.value().cancel.cancel();
+                        }
+                    }
                 }
             }
         }
     });
 
+    // 缓冲提到循环外复用，避免每个报文都分配 64KB
+    let mut buf = vec![0u8; pkt_size];
     loop {
-        let mut buf = vec![0u8; pkt_size];
         let recv = tokio::select! {
             _ = cancel.cancelled() => break,
             r = sock.recv_from(&mut buf) => r,
@@ -489,7 +509,9 @@ async fn udp_proxy(
                         Err(_) => break,
                     }
                 }
-                list.remove(&p);
+                if list.remove(&p).is_some() {
+                    st.udp_sessions.fetch_sub(1, Ordering::Relaxed);
+                }
             });
             state.udp_sessions.fetch_add(1, Ordering::Relaxed);
             let out = up.clone();

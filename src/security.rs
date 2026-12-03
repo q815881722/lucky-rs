@@ -71,6 +71,15 @@ fn cached_regex(pattern: &str) -> Option<regex::Regex> {
     compiled
 }
 
+fn waf_block(_msg: &'static str) -> Response<RBody> {
+    Response::builder()
+        .status(403)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(Full::<Bytes>::new(Bytes::from_static(b"Forbidden by WAF")).map_err(|e| match e {}).boxed())
+        .unwrap_or_else(|_| Response::new(Full::<Bytes>::new(Bytes::from_static(b"Forbidden")).map_err(|e| match e {}).boxed()))
+        .into()
+}
+
 /// WAF 检查：返回 Some(response) 表示拦截。
 pub fn waf_check(
     method: &str,
@@ -81,6 +90,24 @@ pub fn waf_check(
     state: &Arc<AppState>,
 ) -> Option<Response<RBody>> {
     if !cfg.Enable { return None; }
+
+    // URL 长度限制：此前 MaxURLBytes 配置项从未生效
+    if cfg.MaxURLBytes > 0 && uri.len() > cfg.MaxURLBytes {
+        state.logs.push("warn", format!("WAF 拦截 {method} URL 超长 {} > {}", uri.len(), cfg.MaxURLBytes));
+        return Some(waf_block("URL Too Long"));
+    }
+    // 请求体大小限制：用 Content-Length 判断，不缓冲流式请求体（避免破坏大文件上传与转发性能）
+    if cfg.MaxBodyMB > 0 {
+        let cl = headers.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+        if let Some(len) = cl {
+            if len > (cfg.MaxBodyMB as u64).saturating_mul(1024 * 1024) {
+                state.logs.push("warn", format!("WAF 拦截 {method} 请求体过大 {len} 字节"));
+                return Some(waf_block("Payload Too Large"));
+            }
+        }
+    }
     // 同时检测原始 URI 与解码后的 URI（含二次解码），防止百分号编码绕过
     let d1 = url_decode(uri);
     let d2 = url_decode(&d1);
@@ -89,7 +116,7 @@ pub fn waf_check(
     let mut hit = String::new();
     let lower = text.to_ascii_lowercase();
     if cfg.BlockSQLi {
-        for p in ["union select", "or 1=1", "'; drop", "--", "sleep(", "benchmark(", "information_schema"] {
+        for p in ["union select", "union%0aselect", "or 1=1", "'; drop", "'--", "-- ", "sleep(", "benchmark(", "information_schema"] {
             if lower.contains(p) { hit = format!("SQLi:{p}"); break; }
         }
     }
@@ -125,11 +152,15 @@ pub fn waf_check(
     if cfg.Rules.iter().any(|r| r.Enable && r.Name.contains(&hit) && r.Action == "log") {
         return None;
     }
-    let mut b = Response::builder().status(403).header("content-type", "text/plain; charset=utf-8");
+    let mut resp = waf_block("Forbidden");
+    // challenge 动作：带上挑战标识，交给前端/网关处理（此前只是挂了个响应头就 403）
     if let Some(r) = cfg.Rules.iter().find(|r| r.Enable && r.Action == "challenge") {
-        b = b.header("x-waf-challenge", r.Key.as_str());
+        if let Ok(v) = hyper::header::HeaderValue::from_str(r.Key.as_str()) {
+            resp.headers_mut().insert("x-waf-challenge", v);
+        }
+        resp.headers_mut().insert("x-waf-action", hyper::header::HeaderValue::from_static("challenge"));
     }
-    Some(b.body(Full::<Bytes>::new(Bytes::from_static(b"Forbidden by WAF")).map_err(|e| match e {}).boxed()).unwrap())
+    Some(resp)
 }
 
 pub fn waf_request(req: &Request<Bytes>, cfg: &WAFConfigure, state: &Arc<AppState>) -> Option<Response<RBody>> {

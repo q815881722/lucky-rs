@@ -79,7 +79,24 @@ async fn handle(req: Request<Incoming>, ctx: Arc<(DLNAConfigure, String, Ipv4Add
         "/ContentDirectory/control" => {
             let b = req.into_body().collect().await.map(|x| x.to_bytes()).unwrap_or_default();
             let soap = String::from_utf8_lossy(&b);
-            (200, browse_response(&soap, cfg), "text/xml; charset=utf-8")
+            let port = if cfg.ListenPort == 0 { 1901 } else { cfg.ListenPort };
+            let base = format!("http://{ip}:{port}");
+            (200, browse_response(&soap, cfg, &base), "text/xml; charset=utf-8")
+        }
+        // 真正的媒体文件出口：DLNA 客户端拿到的 <res> 是这个地址
+        p if p.starts_with("/media/") => {
+            let rel = percent_decode(&p["/media/".len()..]);
+            match serve_media(&cfg.MediaRoot, &rel) {
+                Some((bytes, mime)) => {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .header("content-type", mime)
+                        .header("accept-ranges", "bytes")
+                        .body(Full::<Bytes>::new(bytes).map_err(|e| match e {}).boxed())
+                        .unwrap());
+                }
+                None => (404, String::new(), "text/plain"),
+            }
         }
         "/ContentDirectory/scpd.xml" => (200, scpd_xml(), "text/xml; charset=utf-8"),
         "/ContentDirectory/event.xml" => (200, event_xml(), "text/xml; charset=utf-8"),
@@ -88,6 +105,39 @@ async fn handle(req: Request<Incoming>, ctx: Arc<(DLNAConfigure, String, Ipv4Add
     };
     Ok(Response::builder().status(code).header("content-type", ct)
         .body(Full::<Bytes>::new(Bytes::from(body)).map_err(|e| match e {}).boxed()).unwrap())
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 安全读取媒体文件：限制在 MediaRoot 内，禁止 .. 穿越
+fn serve_media(root: &str, rel: &str) -> Option<(Bytes, &'static str)> {
+    if rel.contains("..") {
+        return None;
+    }
+    let base = std::path::Path::new(root).canonicalize().ok()?;
+    let target = base.join(rel).canonicalize().ok()?;
+    if !target.starts_with(&base) || !target.is_file() {
+        return None;
+    }
+    let name = target.file_name()?.to_string_lossy().into_owned();
+    let bytes = std::fs::read(&target).ok()?;
+    Some((Bytes::from(bytes), media_mime(&name)))
 }
 
 fn description_xml(uuid: &str, ip: Ipv4Addr, cfg: &DLNAConfigure) -> String {
@@ -126,28 +176,135 @@ fn event_xml() -> String {
     r#"<?xml version="1.0"?><propertyset xmlns="urn:schemas-upnp-org:event-1-0"><property><name>SystemUpdateID</name><value>0</value></property></propertyset>"#.to_string()
 }
 
-fn browse_response(soap: &str, cfg: &DLNAConfigure) -> String {
-    let object = if soap.contains("BroadRoot") || soap.contains(">0<") { "0" } else { "0" };
-    let mut didl = String::from(r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">"#);
-    if let Ok(rd) = std::fs::read_dir(&cfg.MediaRoot) {
-        let mut n = 0;
-        for e in rd.flatten() {
-            if n >= 200 { break; }
-            let name = e.file_name().to_string_lossy().into_owned();
-            let is_dir = e.path().is_dir();
-            let cls = if is_dir { "object.container" } else { "object.item.videoItem" };
-            let id = format!("item-{}", n);
-            didl.push_str(&format!(
-                r#"<item id="{id}" parentID="{object}" restricted="1"><dc:title>{name}</dc:title><upnp:class>{cls}</upnp:class><res protocolInfo="http-get:*:video/mp4:*">file://{}</res></item>"#,
-                e.path().display()
-            ));
-            n += 1;
+/// 从 SOAP 请求里取出 ObjectID（默认 0 表示根目录）
+fn soap_object_id(soap: &str) -> String {
+    let key = "<ObjectID>";
+    if let Some(i) = soap.find(key) {
+        let rest = &soap[i + key.len()..];
+        if let Some(j) = rest.find("</ObjectID>") {
+            let v = rest[..j].trim();
+            if !v.is_empty() {
+                return v.to_string();
+            }
+        }
+    }
+    "0".to_string()
+}
+
+/// ObjectID 采用相对路径编码（根为 0，其余为相对 MediaRoot 的路径），
+/// 之前恒为 "0"，客户端永远只能看到根目录一层。
+fn object_to_path(root: &str, object_id: &str) -> Option<std::path::PathBuf> {
+    let base = std::path::Path::new(root);
+    if object_id == "0" || object_id.is_empty() {
+        return Some(base.to_path_buf());
+    }
+    let rel = object_id.trim_start_matches("dir:");
+    if rel.contains("..") {
+        return None;
+    }
+    Some(base.join(rel))
+}
+
+fn xml_esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn media_mime(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_media(name: &str) -> bool {
+    matches!(
+        name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mkv" | "avi" | "mov" | "mp3" | "flac" | "m4a" | "jpg" | "jpeg" | "png"
+    )
+}
+
+fn browse_response(soap: &str, cfg: &DLNAConfigure, base_url: &str) -> String {
+    let object = soap_object_id(soap);
+    let dir = object_to_path(&cfg.MediaRoot, &object);
+    let mut didl = String::from(
+        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">"#,
+    );
+    let mut returned = 0u32;
+    if let Some(dir) = dir {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                if returned >= 200 {
+                    break;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let path = e.path();
+                let is_dir = path.is_dir();
+                if !is_dir && !is_media(&name) {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&cfg.MediaRoot)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.clone());
+                let id = format!("dir:{rel}");
+                let parent = if object == "0" { "0".to_string() } else { object.clone() };
+                if is_dir {
+                    didl.push_str(&format!(
+                        r#"<container id="{id}" parentID="{parent}" restricted="1" searchable="0"><dc:title>{title}</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>"#,
+                        id = xml_esc(&id),
+                        parent = xml_esc(&parent),
+                        title = xml_esc(&name)
+                    ));
+                } else {
+                    // res 必须是客户端能直接请求的 HTTP URL；此前塞的是 file:// 本地路径，播放器无法播放
+                    let url = format!("{}/media/{}", base_url.trim_end_matches('/'), urlencode(&rel));
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    didl.push_str(&format!(
+                        r#"<item id="{id}" parentID="{parent}" restricted="1"><dc:title>{title}</dc:title><upnp:class>object.item.{kind}Item</upnp:class><res protocolInfo="http-get:*:{mime}:*" size="{size}">{url}</res></item>"#,
+                        id = xml_esc(&id),
+                        parent = xml_esc(&parent),
+                        title = xml_esc(&name),
+                        kind = if media_mime(&name).starts_with("video") { "video" } else if media_mime(&name).starts_with("audio") { "audio" } else { "image" },
+                        mime = media_mime(&name),
+                        size = size,
+                        url = xml_esc(&url)
+                    ));
+                }
+                returned += 1;
+            }
         }
     }
     didl.push_str("</DIDL-Lite>");
-    let didl_esc = didl.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    format!(r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+    let didl_esc = xml_esc(&didl);
+    format!(
+        r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
 <s:Body><u:BrowseResponse xmlns:u="urn:schemas-upnp-org:service:ContentDirectory:1">
-<Result>{didl_esc}</Result><NumberReturned>0</NumberReturned><TotalMatches>0</TotalMatches><UpdateID>0</UpdateID>
-</u:BrowseResponse></s:Body></s:Envelope>"#)
+<Result>{didl_esc}</Result><NumberReturned>{returned}</NumberReturned><TotalMatches>{returned}</TotalMatches><UpdateID>0</UpdateID>
+</u:BrowseResponse></s:Body></s:Envelope>"#
+    )
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
