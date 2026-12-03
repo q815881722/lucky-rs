@@ -33,7 +33,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release --locked
+        run: chmod +x build.sh && ./build.sh --release --locked
 
       - name: Package
         run: |

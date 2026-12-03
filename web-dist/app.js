@@ -244,7 +244,7 @@ async function pull(){
   const j = await api('/api/modules');
   if (j.ret === -1 || j.ret === undefined) { showLogin('登录已失效，请重新登录'); return false; }
   if (j.ret !== 0) { toast(j.msg||'加载失败',true); return false; }
-  S.config=j.config||{}; S.stats=j.stats||{}; S.version=j.version||'';
+  S.config=j.config||{}; S.stats=j.stats||{}; S.version=j.version||''; S.build=j.build||j.version||'';
   const s=S.stats, now=Date.now();
   S.hist.push({t:now,v:(s.bytesIn||0)+(s.bytesOut||0)});
   if(S.hist.length>40) S.hist.shift();
@@ -316,7 +316,7 @@ function render(){
     return `<div class="sb-item ${S.page===k?'active':''}" draggable="true" data-act="nav" data-page="${k}" data-group="${esc(g.g)}" title="${esc(t)}（可拖动排序）">${svg(i)}<span>${esc(t)}</span>${cnt}</div>`;
   }).join('')).join('');
   document.body.innerHTML=`<div class="app">
-    <aside class="sidebar"><div class="sb-brand"><div class="mark">L</div><div><b>Lucky RS</b><small>PURE RUST · ${esc(S.version)}</small></div></div>
+    <aside class="sidebar"><div class="sb-brand"><div class="mark">L</div><div><b>Lucky RS</b><small>PURE RUST · v${esc(S.version)}</small></div></div>
       <nav class="sb-nav">${nav}</nav><div class="sb-foot"><span>© 2026 Lucky RS</span><button class="sb-reset" data-act="nav-reset" title="恢复默认菜单顺序">恢复默认顺序</button></div></aside>
     <div class="nav-mask" data-act="nav-toggle"></div>
     <div class="main"><header class="topbar"><button class="icon-btn menu-btn" data-act="nav-toggle" title="菜单">${svg('menu')}</button><div class="crumb">${esc(TITLE[S.page]||'')}<span id="crumb-sub"></span></div>
@@ -410,7 +410,7 @@ PAGE.advanced=()=>`${head('高级配置','直接编辑完整配置 JSON，适合
     <div style="color:var(--muted);font-size:12px;margin-top:10px">提示：密码字段显示为 ******，保持不变即可；应用后会原子写入配置文件并重载服务。</div></div>`;
 PAGE.about=()=>`${head('关于','版本、平台与功能清单')}
   <div class="grid g2"><div>${card('系统信息','',`<div class="kv">
-    <div class="k">版本</div><div>${esc(S.version)}</div><div class="k">实现</div><div>100% Rust · Tokio · Hyper · rustls</div>
+    <div class="k">版本</div><div>v${esc(S.version)}${S.build && S.build!==S.version ? ` <span class="badge">${esc(S.build)}</span>` : ''}</div><div class="k">实现</div><div>100% Rust · Tokio · Hyper · rustls</div>
     <div class="k">操作系统</div><div>${esc(S.stats.os||'linux')||'linux'}</div><div class="k">架构</div><div>${esc(S.stats.arch||'x86_64')||'x86_64'}</div>
     <div class="k">运行时长</div><div>${fmtDur(S.stats.uptime||0)}</div><div class="k">CPU 核心</div><div>${S.stats.cores||1}</div>
     <div class="k">进程内存</div><div>${fmtBytes(S.stats.rss||0)}</div><div class="k">配置段</div><div>${Object.keys(S.config||{}).length} 个</div>

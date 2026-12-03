@@ -20,7 +20,7 @@ mod traffic;
 mod webservice;
 mod wol;
 
-use config::{load_config, AppState, VERSION};
+use config::{build_info, load_config, AppState, VERSION};
 use std::path::PathBuf;
 
 #[global_allocator]
@@ -43,11 +43,11 @@ fn args() -> (u16, PathBuf) {
                 }
             }
             "-v" | "--version" => {
-                println!("lucky-rs {VERSION}");
+                println!("lucky-rs {VERSION}\n构建: {}", build_info());
                 std::process::exit(0);
             }
             "-h" | "--help" => {
-                println!("lucky-rs {VERSION}\n用法: lucky-rs [-p 管理端口] [-c 配置文件]");
+                println!("lucky-rs {VERSION}\n构建: {}\n用法: lucky-rs [-p 管理端口] [-c 配置文件]", build_info());
                 std::process::exit(0);
             }
             _ => {}

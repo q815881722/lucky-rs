@@ -169,9 +169,11 @@ lucky-rs [-p 管理端口] [-c 配置文件]
 
   -p, --port <PORT>     管理后台端口，默认 16601
   -c, --config <FILE>   配置文件路径，默认 ./lucky.conf
-  -v, --version         打印版本
+  -v, --version         打印版本与构建时间
   -h, --help            打印帮助
 ```
+
+版本号在编译期从 `Cargo.toml` 读取，`./build.sh --release` 还会写入构建时间，方便确认运行中的二进制是否为最新编译。`/version` 与界面「关于」页显示同一份信息。
 
 配置为 JSON，首次启动自动生成；结构与 Lucky 1.4.10 一致，可直接拿原版配置替换。
 
@@ -286,6 +288,8 @@ lucky-rs/
 
 前端没有 npm、没有打包器，`include_dir` 在编译时把 `web-dist/` 打进二进制，所以**单文件即可运行**。
 
+升级后界面没变化时，先看 `/version` 或「关于」页的构建时间：如果时间没变，说明跑的还是旧二进制；如果变了但界面还是旧的，强制刷新一次即可——入口 HTML 会给静态资源带上内容哈希，正常情况下不会再有陈旧缓存。
+
 ---
 
 ## 常见问题
@@ -310,8 +314,9 @@ lucky-rs/
 ## 开发
 
 ```bash
-cargo check          # 快速类型检查
-cargo build --release
+cargo check                # 快速类型检查
+./build.sh --release       # 构建（注入构建时间，推荐）
+cargo build --release      # 不注入构建时间
 node --check web-dist/app.js    # 前端语法检查
 ```
 

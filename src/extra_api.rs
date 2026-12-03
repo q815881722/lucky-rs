@@ -123,7 +123,7 @@ pub fn modules_get(state: &Arc<AppState>) -> Response<RBody> {
     reply(json!({
         "ret": 0,
         "config": v,
-        "version": VERSION,
+        "version": VERSION, "build": crate::config::build_info(),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "stats": stats(state)

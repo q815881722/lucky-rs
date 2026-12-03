@@ -8,11 +8,11 @@ WORKDIR /src
 ARG RUSTFLAGS=""
 ENV RUSTFLAGS=${RUSTFLAGS}
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.sh ./
 COPY src ./src
 COPY web-dist ./web-dist
 
-RUN cargo build --release
+RUN chmod +x build.sh && ./build.sh --release
 
 # ---------- 运行阶段 ----------
 FROM debian:bookworm-slim

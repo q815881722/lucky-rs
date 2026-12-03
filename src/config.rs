@@ -8,7 +8,23 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const VERSION: &str = "2.0.0-rs";
+/// 版本号在编译期从 Cargo.toml 读取，避免代码里再写死一份导致与发布版本不一致。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 构建时间（由 build.sh 注入，没有则为空）
+pub const BUILD_TIME: &str = match option_env!("BUILD_TIME") {
+    Some(v) => v,
+    None => "",
+};
+
+/// 构建信息：版本 + 构建时间（无注入时只有版本号）
+pub fn build_info() -> String {
+    if BUILD_TIME.is_empty() {
+        VERSION.to_string()
+    } else {
+        format!("{VERSION} ({BUILD_TIME})")
+    }
+}
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

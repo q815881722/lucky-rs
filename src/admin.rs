@@ -289,7 +289,7 @@ async fn dispatch(
         return Ok(login(req, state, peer).await);
     }
     if path == "/version" {
-        return Ok(json_resp(200, json!({"ret":0,"version":VERSION})));
+        return Ok(json_resp(200, json!({"ret":0,"version":VERSION,"build":crate::config::build_info()})));
     }
     if path == "/api/lucky" {
         return Ok(crate::extra_api::lucky(&state));
@@ -884,21 +884,58 @@ fn static_file(path: &str, req_headers: Option<&hyper::HeaderMap>) -> Response<R
             return Response::builder()
                 .status(304)
                 .header("etag", tag)
-                .header("cache-control", "public, max-age=0, must-revalidate")
+                .header("cache-control", "no-cache, must-revalidate")
                 .body(Full::<Bytes>::new(Bytes::new()).map_err(|e| match e {}).boxed())
                 .unwrap();
         }
     }
+    // 关键：此前非 HTML 资源缓存 1 小时，升级后浏览器仍用旧 app.js，界面看起来没更新。
+    // 现在所有资源都走 ETag 协商（命中即 304，只传几百字节头），并且 HTML 里的资源引用
+    // 带内容哈希查询串，版本一变 URL 就变，任何缓存层都无法再返回旧文件。
+    let is_html = name.ends_with(".html");
+    let payload: Bytes = if is_html {
+        Bytes::from(inject_asset_version(f.contents()))
+    } else {
+        Bytes::copy_from_slice(f.contents())
+    };
     let mut b = Response::builder()
         .status(200)
         .header("content-type", ct)
-        // HTML 必须每次校验，静态资源可短缓存
-        .header("cache-control",
-            if name.ends_with(".html") { "no-cache" } else { "public, max-age=3600" })
+        .header("cache-control", "no-cache, must-revalidate")
         .header("x-content-type-options", "nosniff");
     if let Some(tag) = etag { b = b.header("etag", tag); }
-    b.body(Full::<Bytes>::new(Bytes::copy_from_slice(f.contents())).map_err(|e| match e {}).boxed())
+    b.body(Full::<Bytes>::new(payload).map_err(|e| match e {}).boxed())
         .unwrap()
+}
+
+/// 把 HTML 里的 /app.css、/app.js 等资源引用改成带内容哈希的 URL。
+/// 引用变了浏览器就会重新拉取，不再受旧缓存影响。
+fn inject_asset_version(html: &[u8]) -> Vec<u8> {
+    let text = match std::str::from_utf8(html) {
+        Ok(t) => t,
+        Err(_) => return html.to_vec(),
+    };
+    let meta = asset_meta();
+    let mut out = text.to_string();
+    for f in WEB.files() {
+        let rel = f.path().to_string_lossy().replace('\\', "/");
+        if rel.ends_with(".html") {
+            continue;
+        }
+        let ver = match meta.get(rel.as_str()) {
+            Some((_, tag)) => tag.trim_matches('"').to_string(),
+            None => continue,
+        };
+        let url = format!("/{rel}");
+        let with_ver = format!("/{rel}?v={ver}");
+        // 精确匹配带引号的引用形式，避免误伤其它文本
+        for quote in ['"', '\''] {
+            let from = format!("{quote}{url}{quote}");
+            let to = format!("{quote}{with_ver}{quote}");
+            out = out.replace(&from, &to);
+        }
+    }
+    out.into_bytes()
 }
 
 /// 进程累计 CPU 时间（utime + stime，单位 tick）
@@ -999,7 +1036,7 @@ fn status(state: &AppState) -> Response<RBody> {
 fn info(state: &AppState) -> Response<RBody> {
     let up = state.start.elapsed().as_secs();
     json_resp(200, json!({"ret":0,"info":{
-        "version":VERSION,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+        "version":VERSION,"build":crate::config::build_info(),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
         "runTime":format!("{}s",up),"uptime":up
     }}))
 }
