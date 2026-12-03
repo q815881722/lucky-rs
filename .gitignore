@@ -22,7 +22,11 @@ preview-*.png
 glass-*.png
 m-*.png
 
-# 交付二进制（用 Releases 分发）
+# 构建/打包产物（用 Releases 分发）
+dist/
+*.tar.gz
+
+# 交付二进制
 lucky-rs-linux-*
 lucky-rs-darwin-*
 lucky-rs-windows-*
